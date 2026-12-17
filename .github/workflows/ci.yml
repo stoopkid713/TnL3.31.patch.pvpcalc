@@ -29,12 +29,22 @@ jobs:
           from pathlib import Path
           import subprocess
 
-          # Compile classic browser scripts without executing page code.
+          # Check inline scripts without executing page code or resolving imports.
           check = """
           const { Script } = require("node:vm");
           const source = require("node:fs").readFileSync(0, "utf8");
           new Script(source, { filename: "index.html", lineOffset: Number(process.argv[1]) });
           """
+
+          # Only classic scripts are compiled by vm.Script. Data blocks
+          # such as JSON-LD must not pass the body-script requirement.
+          CLASSIC_TYPES = {
+              "", "application/ecmascript", "application/javascript",
+              "application/x-ecmascript", "application/x-javascript",
+              "text/ecmascript", "text/javascript", "text/jscript",
+              "text/livescript", "text/x-ecmascript", "text/x-javascript",
+              *(f"text/javascript1.{v}" for v in range(6)),
+          }
 
           class Page(HTMLParser):
               in_body = inline = found_app = False
@@ -44,7 +54,10 @@ jobs:
                   if tag == "body":
                       self.in_body = True
                   if tag == "script":
-                      self.inline = "src" not in dict(attrs)
+                      attributes = dict(attrs)
+                      script_type = (attributes.get("type") or "").strip().lower()
+                      self.module = script_type == "module"
+                      self.inline = "src" not in attributes and (self.module or script_type in CLASSIC_TYPES)
 
               def handle_endtag(self, tag):
                   if tag == "body":
@@ -54,10 +67,13 @@ jobs:
 
               def handle_data(self, text):
                   if self.inline and text.strip():
-                      line = self.getpos()[0]
-                      subprocess.run(["node", "-e", check, str(line - 1)], input=text.encode(), check=True)
+                      if self.module:
+                          command = ["node", "--check", "--input-type=module"]
+                      else:
+                          command = ["node", "-e", check, str(self.getpos()[0] - 1)]
+                      subprocess.run(command, input=text.encode(), check=True)
                       self.checked += 1
-                      self.found_app |= self.in_body
+                      self.found_app |= self.in_body and not self.module
 
           page = Page()
           page.feed(Path("index.html").read_text(encoding="utf-8"))
@@ -65,5 +81,5 @@ jobs:
           if page.inline:
               raise SystemExit("Unclosed inline script")
           if not page.found_app:
-              raise SystemExit("Missing inline application script in the page body")
+              raise SystemExit("Missing classic inline application script in the page body")
           print(f"Checked {page.checked} inline scripts")

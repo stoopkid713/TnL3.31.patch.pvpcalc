@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -13,10 +16,70 @@ jobs:
         node-version: [20]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Use Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
-          cache: npm
-      - run: npm ci
-      - run: npm test --if-present
+      - name: Check inline JavaScript in index.html
+        shell: python3 -I {0}
+        run: |
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import subprocess
+
+          # Check inline scripts without executing page code or resolving imports.
+          check = """
+          const { Script } = require("node:vm");
+          const source = require("node:fs").readFileSync(0, "utf8");
+          new Script(source, { filename: "index.html", lineOffset: Number(process.argv[1]) });
+          """
+
+          # Only classic scripts are compiled by vm.Script. Data blocks
+          # such as JSON-LD must not pass the body-script requirement.
+          CLASSIC_TYPES = {
+              "", "application/ecmascript", "application/javascript",
+              "application/x-ecmascript", "application/x-javascript",
+              "text/ecmascript", "text/javascript", "text/jscript",
+              "text/livescript", "text/x-ecmascript", "text/x-javascript",
+              *(f"text/javascript1.{v}" for v in range(6)),
+          }
+
+          class Page(HTMLParser):
+              in_body = inline = found_app = False
+              checked = 0
+
+              def handle_starttag(self, tag, attrs):
+                  if tag == "body":
+                      self.in_body = True
+                  if tag == "script":
+                      attributes = dict(attrs)
+                      script_type = (attributes.get("type") or "").strip().lower()
+                      self.module = script_type == "module"
+                      self.inline = "src" not in attributes and (self.module or script_type in CLASSIC_TYPES)
+
+              def handle_endtag(self, tag):
+                  if tag == "body":
+                      self.in_body = False
+                  if tag == "script":
+                      self.inline = False
+
+              def handle_data(self, text):
+                  if self.inline and text.strip():
+                      if self.module:
+                          command = ["node", "--check", "--input-type=module"]
+                      else:
+                          command = ["node", "-e", check, str(self.getpos()[0] - 1)]
+                      subprocess.run(command, input=text.encode(), check=True)
+                      self.checked += 1
+                      self.found_app |= self.in_body and not self.module
+
+          page = Page()
+          page.feed(Path("index.html").read_text(encoding="utf-8"))
+          page.close()
+          if page.inline:
+              raise SystemExit("Unclosed inline script")
+          if not page.found_app:
+              raise SystemExit("Missing classic inline application script in the page body")
+          print(f"Checked {page.checked} inline scripts")
